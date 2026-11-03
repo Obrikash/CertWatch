@@ -1,0 +1,31 @@
+# Markdown documents stay local.
+*.[mM][dD]
+*.[mM][aA][rR][kK][dD][oO][wW][nN]
+
+# Local environment and secrets.
+.env
+.env.*
+!.env.example
+secrets/
+*.key
+*.p12
+*.pfx
+
+# Dependencies and generated output.
+node_modules/
+dist/
+build/
+bin/
+coverage/
+*.test
+*.out
+
+# Runtime data.
+data/
+tmp/
+*.log
+
+# Editor and OS files.
+.idea/
+.vscode/
+.DS_Store
