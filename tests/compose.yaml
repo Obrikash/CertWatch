@@ -1,0 +1,23 @@
+# Overrides for a disposable project; never use with the development project name.
+services:
+  db:
+    ports:
+      - "127.0.0.1:${TEST_DB_PORT:?Set TEST_DB_PORT}:5432"
+  backend:
+    environment:
+      CHECK_INTERVAL: 2s
+      CHECK_TIMEOUT: 2s
+    depends_on:
+      fixture:
+        condition: service_healthy
+  fixture:
+    build:
+      context: ./tests
+      dockerfile: Dockerfile.fixture
+    ports:
+      - "127.0.0.1:${TEST_FIXTURE_PORT:?Set TEST_FIXTURE_PORT}:8081"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/healthz"]
+      interval: 2s
+      timeout: 2s
+      retries: 10

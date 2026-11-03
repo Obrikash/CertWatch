@@ -7,30 +7,12 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:17.11-alpine
-        env:
-          POSTGRES_DB: certmonitor_test
-          POSTGRES_USER: certmonitor
-          POSTGRES_PASSWORD: test-password
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U certmonitor -d certmonitor_test"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 10
-    env:
-      TEST_DATABASE_URL: postgres://certmonitor:test-password@localhost:5432/certmonitor_test?sslmode=disable
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: backend/go.mod
           cache-dependency-path: backend/go.sum
-      - name: Check formatting
-        run: test -z "$(gofmt -l backend)"
-      - run: make vet
-      - run: make test-integration
-      - run: make build
+      - name: Test native backend and complete Docker deployment
+        run: make test-compose

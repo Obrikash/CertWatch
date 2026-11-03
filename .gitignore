@@ -17,6 +17,7 @@ dist/
 build/
 bin/
 coverage/
+test-results/
 *.test
 *.out
 
