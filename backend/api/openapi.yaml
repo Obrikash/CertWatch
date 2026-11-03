@@ -1,0 +1,492 @@
+openapi: 3.0.3
+info:
+  title: TLS Certificate Monitor API
+  version: 0.1.0
+  description: |
+    Single-admin certificate inventory and monitoring. All timestamps are RFC 3339.
+    Certificate validity describes dates only; chain trust, hostname verification,
+    and revocation are not evaluated. Browser clients use a same-origin proxy.
+    Network check failures are saved results and return a successful HTTP response.
+servers:
+  - url: http://localhost:8080
+security:
+  - sessionCookie: []
+paths:
+  /healthz:
+    get:
+      operationId: health
+      summary: Process liveness
+      security: []
+      responses:
+        '200':
+          description: Process is running
+  /readyz:
+    get:
+      operationId: readiness
+      summary: PostgreSQL readiness
+      security: []
+      responses:
+        '200':
+          description: Database is reachable
+        '503':
+          $ref: '#/components/responses/Error'
+  /api/v1/auth/login:
+    post:
+      operationId: login
+      summary: Sign in and set an HttpOnly, SameSite=Strict session cookie
+      description: Ten attempts per minute per process, with a burst of ten. Secure cookies are enabled by default outside the local Compose setup.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [username, password]
+              properties:
+                username: {type: string, maxLength: 200}
+                password: {type: string, format: password, maxLength: 128}
+      responses:
+        '200':
+          description: Session created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [username, expires_at]
+                properties:
+                  username: {type: string}
+                  expires_at: {type: string, format: date-time}
+        '401':
+          $ref: '#/components/responses/Error'
+        '429':
+          description: Login budget exhausted; Retry-After is in seconds
+          headers:
+            Retry-After:
+              schema: {type: integer}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        default:
+          $ref: '#/components/responses/Error'
+  /api/v1/auth/me:
+    get:
+      operationId: currentAdmin
+      summary: Read the current administrator
+      responses:
+        '200':
+          description: Authenticated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [username]
+                properties:
+                  username: {type: string}
+        default:
+          $ref: '#/components/responses/Error'
+  /api/v1/auth/logout:
+    post:
+      operationId: logout
+      summary: Revoke the session and clear its cookie
+      responses:
+        '204':
+          description: Signed out
+        default:
+          $ref: '#/components/responses/Error'
+  /api/v1/services:
+    get:
+      operationId: listServices
+      summary: Search and filter the registry
+      description: All supplied filters are combined. Sorted by descending service ID. Active services are returned by default.
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+        - in: query
+          name: q
+          description: Case-insensitive substring in name or host, maximum 253 bytes
+          schema: {type: string}
+        - in: query
+          name: archived
+          schema: {type: boolean, default: false}
+        - in: query
+          name: renewal_in_progress
+          schema: {type: boolean}
+        - in: query
+          name: validity
+          schema: {$ref: '#/components/schemas/Validity'}
+        - in: query
+          name: check_status
+          schema: {$ref: '#/components/schemas/CheckStatus'}
+      responses:
+        '200':
+          description: Matching services
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total, limit, offset]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: '#/components/schemas/Service'}
+                  total: {type: integer}
+                  limit: {type: integer}
+                  offset: {type: integer}
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: createService
+      summary: Register a service and perform its initial check
+      description: |
+        Host and port are immutable. Duplicate endpoints return 409, including archived entries.
+        A failed TLS connection is saved as an initial check with success=false.
+        If registration succeeds but saving its initial check fails, 201 includes a warning.
+        Only register endpoints the administrator is authorized to monitor.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, host]
+              properties:
+                name: {type: string, minLength: 1, maxLength: 200}
+                host:
+                  type: string
+                  maxLength: 253
+                  description: ASCII DNS name, IPv4, or bare IPv6; no scheme, path, credentials, or port
+                port: {type: integer, minimum: 1, maximum: 65535, default: 443, nullable: true}
+                owner: {type: string, maxLength: 200, default: ''}
+                notes: {type: string, maxLength: 4000, default: ''}
+      responses:
+        '201':
+          description: Service persisted; Location points to its detail route
+          headers:
+            Location:
+              schema: {type: string}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ServiceResponse'}
+        default:
+          $ref: '#/components/responses/Error'
+  /api/v1/services/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ServiceID'
+    get:
+      operationId: getService
+      summary: Read a service, its current certificate, and latest check
+      responses:
+        '200':
+          $ref: '#/components/responses/Service'
+        default:
+          $ref: '#/components/responses/Error'
+    patch:
+      operationId: updateService
+      summary: Edit metadata of an active service
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              properties:
+                name: {type: string, minLength: 1, maxLength: 200}
+                owner: {type: string, maxLength: 200}
+                notes: {type: string, maxLength: 4000}
+      responses:
+        '200':
+          $ref: '#/components/responses/Service'
+        default:
+          $ref: '#/components/responses/Error'
+  /api/v1/services/{id}/check:
+    parameters:
+      - $ref: '#/components/parameters/ServiceID'
+    post:
+      operationId: checkService
+      summary: Run and save a synchronous TLS check
+      description: |
+        May take CHECK_TIMEOUT (10 seconds by default). Concurrent edits/checks may return
+        409 service_busy. Archived services return 409. Retrieval errors preserve the prior
+        certificate and last_success_at. A different fingerprint records a replacement and
+        clears renewal work; expiry is evaluated independently for the new certificate.
+      responses:
+        '200':
+          $ref: '#/components/responses/Service'
+        default:
+          $ref: '#/components/responses/Error'
+  /api/v1/services/{id}/renewal:
+    parameters:
+      - $ref: '#/components/parameters/ServiceID'
+    put:
+      operationId: startRenewal
+      summary: Start renewal work or update its note
+      description: Repeating the same active renewal note is idempotent. Previous notes remain in event history.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                note: {type: string, maxLength: 4000, default: ''}
+      responses:
+        '200':
+          $ref: '#/components/responses/Service'
+        default:
+          $ref: '#/components/responses/Error'
+  /api/v1/services/{id}/archive:
+    parameters:
+      - $ref: '#/components/parameters/ServiceID'
+    post:
+      operationId: archiveService
+      summary: Stop monitoring and preserve all history
+      description: Idempotent. Archive waits for an in-flight check or returns service_busy. Archived services cannot be edited or checked. No deletion or restore endpoint is provided in this MVP.
+      responses:
+        '200':
+          $ref: '#/components/responses/Service'
+        default:
+          $ref: '#/components/responses/Error'
+  /api/v1/services/{id}/checks:
+    parameters:
+      - $ref: '#/components/parameters/ServiceID'
+    get:
+      operationId: listChecks
+      summary: Check history, newest first
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Paginated check history
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/HistoryPage'
+                  - type: object
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: {$ref: '#/components/schemas/Check'}
+        default:
+          $ref: '#/components/responses/Error'
+  /api/v1/services/{id}/certificates:
+    parameters:
+      - $ref: '#/components/parameters/ServiceID'
+    get:
+      operationId: listCertificates
+      summary: Unique observed certificates, newest discovery first
+      description: Fingerprints are deduplicated per service. Reinstallation of an old certificate is recorded in events.
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Paginated certificate history
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/HistoryPage'
+                  - type: object
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: {$ref: '#/components/schemas/Certificate'}
+        default:
+          $ref: '#/components/responses/Error'
+  /api/v1/services/{id}/events:
+    parameters:
+      - $ref: '#/components/parameters/ServiceID'
+    get:
+      operationId: listEvents
+      summary: Lifecycle events, newest first
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Paginated event history
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/HistoryPage'
+                  - type: object
+                    required: [items]
+                    properties:
+                      items:
+                        type: array
+                        items: {$ref: '#/components/schemas/Event'}
+        default:
+          $ref: '#/components/responses/Error'
+  /api/v1/dashboard:
+    get:
+      operationId: dashboard
+      summary: Independent state counters for active services
+      responses:
+        '200':
+          description: Active registry summary
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [total_services, by_validity, by_check_status, renewal_in_progress]
+                properties:
+                  total_services: {type: integer}
+                  renewal_in_progress: {type: integer}
+                  by_validity:
+                    type: object
+                    required: [unknown, not_yet_valid, valid, expiring, critical, expired]
+                    additionalProperties: {type: integer}
+                    description: Keys are all six Validity values; counts are mutually exclusive
+                  by_check_status:
+                    type: object
+                    required: [never_checked, success, error]
+                    additionalProperties: {type: integer}
+        default:
+          $ref: '#/components/responses/Error'
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: certificate_monitor_session
+  parameters:
+    ServiceID:
+      in: path
+      name: id
+      required: true
+      schema: {type: integer, format: int64, minimum: 1}
+    Limit:
+      in: query
+      name: limit
+      schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+    Offset:
+      in: query
+      name: offset
+      schema: {type: integer, minimum: 0, default: 0}
+  responses:
+    Error:
+      description: |
+        400 invalid input; 401 unauthenticated; 403 cross-origin mutation;
+        404 not found; 409 duplicate_service, archived_service, or service_busy;
+        415 wrong Content-Type; 429 login rate limit; 500 persistence/server error.
+        JSON request bodies are limited to 16 KiB and reject unknown fields.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Service:
+      description: Current service state
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ServiceResponse'}
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: {type: string}
+            message: {type: string}
+    Validity:
+      type: string
+      enum: [unknown, not_yet_valid, valid, expiring, critical, expired]
+      description: Unknown without a certificate; before not_before is not_yet_valid; at/after not_after is expired; at most 7 days is critical; at most 30 days is expiring; otherwise valid
+    CheckStatus:
+      type: string
+      enum: [never_checked, success, error]
+    ServiceResponse:
+      type: object
+      required: [service]
+      properties:
+        service: {$ref: '#/components/schemas/Service'}
+        warning: {type: string}
+    Service:
+      type: object
+      required: [id, name, host, port, owner, notes, created_at, updated_at, archived_at, renewal_in_progress, renewal_note, current_certificate, last_check, last_success_at, validity, check_status]
+      properties:
+        id: {type: integer, format: int64}
+        name: {type: string}
+        host: {type: string}
+        port: {type: integer}
+        owner: {type: string}
+        notes: {type: string}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        archived_at: {type: string, format: date-time, nullable: true}
+        renewal_in_progress: {type: boolean}
+        renewal_note: {type: string}
+        current_certificate:
+          anyOf:
+            - $ref: '#/components/schemas/Certificate'
+            - type: object
+              nullable: true
+              enum: [null]
+        last_check:
+          anyOf:
+            - $ref: '#/components/schemas/Check'
+            - type: object
+              nullable: true
+              enum: [null]
+        last_success_at: {type: string, format: date-time, nullable: true}
+        validity: {$ref: '#/components/schemas/Validity'}
+        check_status: {$ref: '#/components/schemas/CheckStatus'}
+    Certificate:
+      type: object
+      required: [id, fingerprint_sha256, serial_number, subject, issuer, dns_names, ip_addresses, not_before, not_after, first_seen_at]
+      properties:
+        id: {type: integer, format: int64}
+        fingerprint_sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+        serial_number: {type: string, description: Lowercase hexadecimal}
+        subject: {type: string}
+        issuer: {type: string}
+        dns_names:
+          type: array
+          items: {type: string}
+        ip_addresses:
+          type: array
+          items: {type: string}
+        not_before: {type: string, format: date-time}
+        not_after: {type: string, format: date-time}
+        first_seen_at: {type: string, format: date-time}
+    Check:
+      type: object
+      required: [id, checked_at, success, error, source, certificate_id]
+      properties:
+        id: {type: integer, format: int64}
+        checked_at: {type: string, format: date-time}
+        success: {type: boolean}
+        error: {type: string, description: Empty on success; diagnostic text on failure}
+        source: {type: string, enum: [initial, manual, scheduled]}
+        certificate_id: {type: integer, format: int64, nullable: true}
+    Event:
+      type: object
+      required: [id, kind, note, created_at, previous_certificate_id, certificate_id]
+      properties:
+        id: {type: integer, format: int64}
+        kind:
+          type: string
+          enum: [created, updated, renewal_started, renewal_updated, certificate_discovered, certificate_replaced, archived]
+        note: {type: string}
+        created_at: {type: string, format: date-time}
+        previous_certificate_id: {type: integer, format: int64, nullable: true}
+        certificate_id: {type: integer, format: int64, nullable: true}
+    HistoryPage:
+      type: object
+      required: [limit, offset, has_more]
+      properties:
+        limit: {type: integer}
+        offset: {type: integer}
+        has_more: {type: boolean}
