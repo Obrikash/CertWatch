@@ -1,0 +1,55 @@
+CertWatch MVP
+
+Requirements: Docker with Compose and Python 3. Go 1.26+ is also needed for
+the complete test command. Host Node.js is optional; frontend tests and builds
+run inside Docker. React, TypeScript and Vite dependencies are locked.
+
+Start an empty workspace:
+    make up
+    Open http://localhost:3000
+    Login: ADMIN_USERNAME in .env (admin by default)
+    Password: ADMIN_PASSWORD in .env
+
+The first run creates a private local .env with random passwords. Existing
+settings are preserved. The database volume survives shutdowns. Never commit .env.
+COOKIE_SECURE=false is for loopback HTTP; use true when serving behind HTTPS.
+
+Start the local course demonstration:
+    make demo
+    Open http://localhost:3000
+
+Seven local fixture endpoints demonstrate healthy, expiring, critical, expired,
+not-yet-valid, replaceable, and unreachable services. Demo monitoring runs every
+15 seconds. Regular monitoring runs hourly. Existing demo entries are preserved.
+
+Replacement scenario:
+    1. Open 'Сервис для замены'.
+    2. Click 'Начать замену' and save a note.
+    3. Run: make demo-rotate
+    4. Click 'Проверить сейчас' or wait for monitoring, then refresh the page.
+    5. See the new certificate, cleared renewal flag, and preserved history.
+    6. Archive the service and inspect it in the archive tab.
+
+Fixture certificates are self-signed and regenerated if the fixture container
+is recreated. Their control API is exposed only on localhost:9081. It is absent
+from the regular stack. TLS validity states describe dates, not certificate trust.
+
+Tests:
+    make test-compose
+
+This runs frontend interaction tests and a production TypeScript/Vite build,
+Go vet/build/race/database tests, and the real deployed HTTP/TLS lifecycle
+through the frontend proxy. It also verifies restart persistence, authentication,
+database recovery and archive behavior. Test credentials, ports and volumes are
+isolated; test containers and their volume are cleaned up. The report is saved
+to ignored test-results/compose.json. CI runs the same command.
+
+Stop the app (keeps data):
+    make down
+
+Development:
+    Backend: export DATABASE_URL, ADMIN_USERNAME, ADMIN_PASSWORD and COOKIE_SECURE,
+    then cd backend && go run ./cmd/server. Native Go does not load .env itself.
+    Frontend, with Node.js 24+: cd frontend && npm ci && npm run dev
+    Vite proxies /api to localhost:8080. Browser navigation uses URL fragments.
+    API contract: backend/api/openapi.yaml

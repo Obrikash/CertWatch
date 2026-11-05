@@ -5,6 +5,7 @@ import contextlib
 import http.cookiejar
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import shutil
@@ -84,9 +85,9 @@ class API:
 
 
 def ports():
-    # Reserve all three together so the OS cannot return the same port twice.
+    # Reserve ports together so the OS cannot return the same port twice.
     with contextlib.ExitStack() as stack:
-        sockets = [stack.enter_context(socket.socket()) for _ in range(3)]
+        sockets = [stack.enter_context(socket.socket()) for _ in range(4)]
         for sock in sockets:
             sock.bind(("127.0.0.1", 0))
         return [sock.getsockname()[1] for sock in sockets]
@@ -101,7 +102,7 @@ def run():
     go, gofmt = shutil.which("go"), shutil.which("gofmt")
     require(docker and go and gofmt, "Install Docker Desktop, Go, and gofmt first")
     project = f"certmonitor-test-{os.getpid()}-{secrets.token_hex(3)}"
-    api_port, db_port, fixture_port = ports()
+    web_port, api_port, db_port, fixture_port = ports()
     password, db_password = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
     env = os.environ.copy()
     # Docker's credential helper may live beside a CLI omitted from the shell PATH.
@@ -110,6 +111,7 @@ def run():
         "ADMIN_USERNAME": "compose-admin", "ADMIN_PASSWORD": password,
         "POSTGRES_PASSWORD": db_password, "COOKIE_SECURE": "false",
         "BACKEND_PORT": str(api_port), "TEST_DB_PORT": str(db_port),
+        "WEB_PORT": str(web_port),
         "TEST_FIXTURE_PORT": str(fixture_port), "SESSION_TTL": "12h",
         "CHECK_INTERVAL": "2s", "CHECK_TIMEOUT": "2s",
     }
@@ -129,13 +131,28 @@ def run():
         def dc(*args):
             command(*compose, *args)
 
-        api, fixture = API(api_port), API(fixture_port)
+        # Exercise all lifecycle requests through the real browser-facing proxy.
+        api, fixture = API(web_port), API(fixture_port)
         try:
             with step("Compose configuration, image builds, migrations, and health checks"):
                 dc("config", "--quiet")
                 dc("up", "--build", "--detach", "--wait", "--wait-timeout", "120")
                 api.request("GET", "/healthz")
                 api.request("GET", "/readyz")
+
+            with step("Frontend production assets, SPA routing, and same-origin API proxy"):
+                with urllib.request.urlopen(api.base, timeout=5) as response:
+                    html = response.read().decode()
+                    require('CertWatch' in html, "Frontend HTML is missing its title")
+                    require('Content-Security-Policy' in response.headers, "Frontend security headers missing")
+                assets = re.findall(r'(?:src|href)="(/assets/[^"]+)"', html)
+                require(len(assets) >= 2, "Bundled frontend JS/CSS not found")
+                for asset in assets:
+                    with urllib.request.urlopen(api.base + asset, timeout=5) as response:
+                        require(response.status == 200, f"Frontend asset missing: {asset}")
+                with urllib.request.urlopen(api.base + '/services/1', timeout=5) as response:
+                    require(response.read().decode() == html, "SPA navigation fallback failed")
+                API(api_port).request("GET", "/healthz")
 
             with step("Go formatting, vet, native build, race tests, and PostgreSQL integration"):
                 formatted = subprocess.check_output(
@@ -151,7 +168,7 @@ def run():
             with step("Authentication, session cookie flags, and cross-origin protection"):
                 api.request("GET", "/api/v1/services", status=401)
                 api.request("POST", "/api/v1/auth/login", {"username": "compose-admin", "password": "wrong"}, status=401)
-                api.request("POST", "/api/v1/auth/login", {"username": "compose-admin", "password": password})
+                api.request("POST", "/api/v1/auth/login", {"username": "compose-admin", "password": password}, origin=api.base)
                 cookie = next(iter(api.cookies))
                 require(cookie.has_nonstandard_attr("HttpOnly"), "Session cookie is not HttpOnly")
                 require(cookie.get_nonstandard_attr("SameSite") == "Strict", "Wrong SameSite cookie setting")

@@ -1,4 +1,6 @@
-.PHONY: test test-integration test-compose vet build up down
+.PHONY: test test-integration test-compose vet build init up down demo demo-rotate
+
+DOCKER := $(shell command -v docker 2>/dev/null || printf '%s' "$$HOME/.docker/bin/docker")
 
 test:
 	cd backend && go test -race ./...
@@ -16,8 +18,18 @@ vet:
 build:
 	cd backend && go build -o ../bin/server ./cmd/server
 
-up:
-	docker compose up --build -d
+init:
+	python3 scripts/setup_env.py
+
+up: init
+	"$(DOCKER)" compose up --build -d --wait
 
 down:
-	docker compose down
+	"$(DOCKER)" compose down --remove-orphans
+
+demo: init
+	"$(DOCKER)" compose -f compose.yaml -f compose.demo.yaml up --build -d --wait
+	python3 scripts/demo.py seed
+
+demo-rotate:
+	python3 scripts/demo.py rotate

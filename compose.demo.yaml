@@ -1,0 +1,19 @@
+# Optional local TLS fixtures for the course demonstration.
+services:
+  backend:
+    environment:
+      CHECK_INTERVAL: 15s
+    depends_on:
+      fixture:
+        condition: service_healthy
+  fixture:
+    build:
+      context: ./tests
+      dockerfile: Dockerfile.fixture
+    ports:
+      - "127.0.0.1:${DEMO_CONTROL_PORT:-9081}:8081"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/healthz"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
